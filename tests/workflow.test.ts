@@ -82,7 +82,7 @@ function startFakePaperless(): Promise<http.Server> {
         }
       }
       if (u.pathname === "/api/documents/" && req.method === "GET") {
-        const q = (u.searchParams.get("title__icontains") ?? "").toLowerCase();
+        const q = (u.searchParams.get("query") ?? u.searchParams.get("title__icontains") ?? "").toLowerCase();
         const results = [...docs.values()].filter((d) => d.title.toLowerCase().includes(q)).map(({ perms: _p, ...r }) => r);
         return send(200, { count: results.length, next: null, results });
       }

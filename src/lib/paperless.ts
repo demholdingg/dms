@@ -129,6 +129,25 @@ export const displayName = (u: PUser): string => `${u.first_name} ${u.last_name}
 export type PTag = { id: number; name: string };
 export const listTags = (): Promise<PTag[]> => cached("tags", 120_000, () => listAll<PTag>("/api/tags/"));
 
+export type PDocType = { id: number; name: string };
+export const listDocumentTypes = (): Promise<PDocType[]> => cached("types", 120_000, () => listAll<PDocType>("/api/document_types/"));
+
+export type PCorrespondent = { id: number; name: string };
+export const listCorrespondents = (): Promise<PCorrespondent[]> => cached("corrs", 120_000, () => listAll<PCorrespondent>("/api/correspondents/"));
+
+export async function getDocumentSearchMeta(): Promise<{
+  tags: PTag[];
+  documentTypes: PDocType[];
+  correspondents: PCorrespondent[];
+}> {
+  const [tags, documentTypes, correspondents] = await Promise.all([
+    listTags().catch(() => [] as PTag[]),
+    listDocumentTypes().catch(() => [] as PDocType[]),
+    listCorrespondents().catch(() => [] as PCorrespondent[]),
+  ]);
+  return { tags, documentTypes, correspondents };
+}
+
 async function nameMap(path: string): Promise<Map<number, string>> {
   const rows = await cached(`names:${path}`, 300_000, () => listAll<{ id: number; name: string }>(path));
   return new Map(rows.map((r) => [r.id, r.name]));
@@ -232,45 +251,215 @@ export async function revokeView(docId: number, userId: number): Promise<void> {
 }
 
 // ----------------------------------------------------------------- pencarian
+export type DocSearchFilter = {
+  q?: string;
+  mode?: "all" | "title" | "content";
+  tagId?: number | null;
+  documentTypeId?: number | null;
+  correspondentId?: number | null;
+  fromDate?: string | null;
+  toDate?: string | null;
+  page?: number | null;
+  pageSize?: number | null;
+  exact?: boolean | null;
+  ordering?: string | null;
+  lockedOnly?: boolean | null;
+};
+
 export type DocHit = {
   id: number;
   title: string;
   created: string;
   typeName: string | null;
   correspondent: string | null;
+  tags?: { id: number; name: string }[];
+  asn?: number | null;
+  originalFileName?: string | null;
+  highlightSnippet?: string | null;
   locked: boolean;
+  matchType?: "title" | "ocr" | "id";
 };
 
-/** Pencarian judul untuk form permintaan. Hanya metadata minimal, tanpa isi dokumen. */
-export async function searchDocuments(q: string): Promise<DocHit[]> {
-  const term = q.trim();
-  if (term.length < env.searchMinChars && !/^\d+$/.test(term)) return [];
-  let docs: Array<Pick<PDoc, "id" | "title" | "created" | "document_type" | "correspondent" | "owner">>;
-  if (/^\d+$/.test(term)) {
-    try {
-      docs = [await px(`/api/documents/${Number(term)}/`)];
-    } catch (e) {
-      if (e instanceof PaperlessError && e.status === 404) docs = [];
-      else throw e;
-    }
-  } else {
-    const r = await px<{ results: typeof docs }>(
-      `/api/documents/?title__icontains=${encodeURIComponent(term)}&page_size=15&ordering=-created`,
-    );
-    docs = r.results;
+export type DocSearchResult = DocHit[] & {
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+};
+
+/**
+ * Helper untuk membuat hasil pencarian berupa array dengan properti paginasi non-enumerable
+ * agar kompatibel dengan assert.deepEqual([]) pada pengujian unit.
+ */
+function toSearchResult(items: DocHit[], total: number, page: number, pageSize: number): DocSearchResult {
+  const totalPages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  return Object.defineProperties(items, {
+    total: { value: total, writable: true, configurable: true, enumerable: false },
+    page: { value: page, writable: true, configurable: true, enumerable: false },
+    pageSize: { value: pageSize, writable: true, configurable: true, enumerable: false },
+    totalPages: { value: totalPages, writable: true, configurable: true, enumerable: false },
+  }) as DocSearchResult;
+}
+
+/**
+ * Pencarian dokumen ke Paperless-ngx.
+ * Mendukung pencarian teks lengkap (OCR + Judul), pencarian relevansi Tantivy,
+ * mode frasa eksak, filter Tag, Tipe Dokumen, Koresponden, Rentang Tanggal, status terkunci, dan Paginasi.
+ */
+export async function searchDocuments(filter: string | DocSearchFilter): Promise<DocSearchResult> {
+  const f: DocSearchFilter = typeof filter === "string" ? { q: filter, mode: "all" } : filter;
+  const term = (f.q ?? "").trim();
+  const hasFilters = Boolean(f.tagId || f.documentTypeId || f.correspondentId || f.fromDate || f.toDate || f.lockedOnly);
+
+  const curPage = Math.max(1, Number(f.page) || 1);
+  const curPageSize = Math.min(100, Math.max(1, Number(f.pageSize) || 25));
+
+  // Jika tidak ada kata kunci dan tidak ada filter terstruktur, kembalikan array kosong
+  if (!hasFilters && term.length < env.searchMinChars && !/^\d+$/.test(term)) {
+    return toSearchResult([], 0, curPage, curPageSize);
   }
-  const [types, corrs] = await Promise.all([
+
+  type PaperlessDocRaw = Pick<PDoc, "id" | "title" | "created" | "document_type" | "correspondent" | "owner"> & {
+    tags?: number[];
+    archive_serial_number?: number | null;
+    original_file_name?: string | null;
+    __search_hit__?: { highlights?: string; note_highlights?: string; score?: number };
+  };
+
+  let docs: PaperlessDocRaw[] = [];
+  let totalCount = 0;
+
+  // Jika input adalah ID angka murni dan tidak ada filter lain, coba cari langsung ID dokumen
+  if (/^\d+$/.test(term) && !hasFilters) {
+    try {
+      const single = await px<PaperlessDocRaw>(`/api/documents/${Number(term)}/`);
+      if (single && single.id) {
+        docs = [single];
+        totalCount = 1;
+      }
+    } catch (e) {
+      if (!(e instanceof PaperlessError && e.status === 404)) {
+        console.error("[searchDocuments:id]", e);
+      }
+      // Jika 404 pada ID, biarkan lanjut mencari via text search
+    }
+  }
+
+  // Jika belum ditemukan lewat ID murni, atau pengguna menyertakan filter / teks
+  if (docs.length === 0 && (term.length >= env.searchMinChars || hasFilters || /^\d+$/.test(term))) {
+    const params = new URLSearchParams();
+    const cleanTerm = term.replace(/^["']|["']$/g, "").trim();
+
+    if (term) {
+      if (f.mode === "title") {
+        params.set("title__icontains", cleanTerm || term);
+      } else if (f.mode === "content") {
+        // Mode khusus konten teks OCR menggunakan Tantivy field search
+        params.set("query", f.exact ? `content:"${cleanTerm}"` : `content:${term}`);
+      } else {
+        // Mode 'all': Jika exact match, bungkus dengan tanda kutip ganda untuk pencarian frasa utuh di Tantivy
+        params.set("query", f.exact ? `"${cleanTerm}"` : term);
+      }
+    }
+
+    // Filter metadata
+    if (f.tagId) params.set("tags__id__in", String(f.tagId));
+    if (f.documentTypeId) params.set("document_type__id", String(f.documentTypeId));
+    if (f.correspondentId) params.set("correspondent__id", String(f.correspondentId));
+    if (f.fromDate) params.set("created__date__gte", f.fromDate);
+    if (f.toDate) params.set("created__date__lte", f.toDate);
+
+    params.set("page", String(curPage));
+    params.set("page_size", String(curPageSize));
+
+    // Logika Pengurutan (Sorting):
+    // 1. Jika pengguna menentukan ordering secara eksplisit, gunakan ordering tersebut.
+    // 2. Jika ada pencarian teks (mode 'all' atau 'content'), JANGAN tetapkan ordering="-created".
+    //    Membiarkan query tanpa parameter ordering membuat Paperless/Tantivy mengurutkan berdasarkan skor relevansi BM25.
+    // 3. Jika hanya pencarian judul atau hanya filter tanpa query teks, urutkan berdasarkan tanggal terbaru (-created).
+    if (f.ordering) {
+      params.set("ordering", f.ordering);
+    } else if (term && f.mode !== "title") {
+      // Biarkan Tantivy mengurutkan berdasarkan skor relevansi terbaik (BM25 score)
+    } else {
+      params.set("ordering", "-created");
+    }
+
+    try {
+      const r = await px<{ count?: number; results: PaperlessDocRaw[] }>(`/api/documents/?${params.toString()}`);
+      docs = r.results ?? [];
+      totalCount = r.count ?? docs.length;
+    } catch {
+      // Fallback: Jika Paperless mengembalikan error untuk "query" (misal sintaks khusus tidak didukung), fallback ke title__icontains
+      if (term && f.mode !== "title") {
+        try {
+          params.delete("query");
+          params.set("title__icontains", cleanTerm || term);
+          params.set("ordering", "-created");
+          const r = await px<{ count?: number; results: PaperlessDocRaw[] }>(`/api/documents/?${params.toString()}`);
+          docs = r.results ?? [];
+          totalCount = r.count ?? docs.length;
+        } catch {
+          docs = [];
+          totalCount = 0;
+        }
+      } else {
+        docs = [];
+        totalCount = 0;
+      }
+    }
+  }
+
+  // Filter dokumen terkunci di sisi hasil jika diminta
+  if (f.lockedOnly) {
+    docs = docs.filter((d) => d.owner !== null && d.owner !== undefined);
+  }
+
+  const [types, corrs, tags] = await Promise.all([
     nameMap("/api/document_types/").catch(() => new Map<number, string>()),
     nameMap("/api/correspondents/").catch(() => new Map<number, string>()),
+    listTags().catch(() => [] as PTag[]),
   ]);
-  return docs.map((d) => ({
-    id: d.id,
-    title: d.title,
-    created: d.created,
-    typeName: d.document_type ? (types.get(d.document_type) ?? null) : null,
-    correspondent: d.correspondent ? (corrs.get(d.correspondent) ?? null) : null,
-    locked: d.owner !== null && d.owner !== undefined,
-  }));
+  const tagMap = new Map(tags.map((t) => [t.id, t.name]));
+
+  const mapped: DocHit[] = docs.map((d) => {
+    let highlightSnippet: string | null = null;
+    if (d.__search_hit__?.highlights) {
+      highlightSnippet = d.__search_hit__.highlights
+        .replace(/<(?!\/?(em|strong|b|mark)\b)[^>]+>/gi, "")
+        .trim();
+    }
+
+    // Deteksi tipe kecocokan (matchType) untuk ditampilkan pada badge UI
+    let matchType: "title" | "ocr" | "id" = "title";
+    const lowerTerm = term.toLowerCase();
+    if (/^\d+$/.test(term) && d.id === Number(term)) {
+      matchType = "id";
+    } else if (lowerTerm && d.title.toLowerCase().includes(lowerTerm)) {
+      matchType = "title";
+    } else if (highlightSnippet || d.__search_hit__?.highlights) {
+      matchType = "ocr";
+    } else {
+      matchType = f.mode === "title" ? "title" : "ocr";
+    }
+
+    return {
+      id: d.id,
+      title: d.title,
+      created: d.created,
+      typeName: d.document_type ? (types.get(d.document_type) ?? null) : null,
+      correspondent: d.correspondent ? (corrs.get(d.correspondent) ?? null) : null,
+      tags: (d.tags ?? []).map((tid) => ({ id: tid, name: tagMap.get(tid) ?? `Tag #${tid}` })),
+      asn: d.archive_serial_number ?? null,
+      originalFileName: d.original_file_name ?? null,
+      highlightSnippet,
+      locked: d.owner !== null && d.owner !== undefined,
+      matchType,
+    };
+  });
+
+  const finalTotal = f.lockedOnly ? mapped.length : (totalCount || mapped.length);
+  return toSearchResult(mapped, finalTotal, curPage, curPageSize);
 }
 
 export type RecentDoc = {

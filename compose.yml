@@ -11,7 +11,7 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "${PORTAL_PORT:-3000}:3000"
+      - "${PORTAL_PORT:-3001}:3001"
     environment:
       PAPERLESS_URL: "${PAPERLESS_URL:-http://192.168.10.109:8010}"
       PAPERLESS_PUBLIC_URL: "${PAPERLESS_PUBLIC_URL:-http://192.168.10.109:8010}"
@@ -21,7 +21,7 @@ services:
       SESSION_SECRET: "${SESSION_SECRET:-fh5M3xaNf/WSChJCn8qWsUlZ+e7Mr86Ypc2Hlo02F+rj576V8EanaTiK69c6sQ7I}"
       SESSION_HOURS: "${SESSION_HOURS:-8}"
       COOKIE_SECURE: "${COOKIE_SECURE:-false}"
-      APP_URL: "${APP_URL:-http://192.168.10.109:3000}"
+      APP_URL: "${APP_URL:-http://192.168.10.109:3001}"
       DISPLAY_TZ: "${DISPLAY_TZ:-Asia/Jakarta}"
       SEARCH_MIN_CHARS: "${SEARCH_MIN_CHARS:-3}"
       MAX_GRANT_ATTEMPTS: "${MAX_GRANT_ATTEMPTS:-10}"

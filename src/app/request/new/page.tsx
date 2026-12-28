@@ -13,7 +13,7 @@ export default async function NewRequest({ searchParams }: { searchParams: SP })
       <h1>Ajukan akses dokumen</h1>
       <Flash />
       <form action={createRequestAction} className="card" style={{ maxWidth: 640 }}>
-        <DocSearch initialId={/^\d+$/.test(doc) ? doc : undefined} />
+        <DocSearch initialId={/^\d+$/.test(doc) ? doc : undefined} defaultLockedOnly />
         <label>
           Alasan permintaan (minimal 10 karakter)
           <textarea name="reason" rows={4} required minLength={10} maxLength={1000} />

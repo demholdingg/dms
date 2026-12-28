@@ -8,7 +8,8 @@ export async function exportActivityReport(
   format: string,
   accessOnly: boolean,
 ): Promise<Response> {
-  if (format !== "xlsx" && format !== "pdf") {
+  const fmt = format.toLowerCase();
+  if (fmt !== "xlsx" && fmt !== "xls" && fmt !== "pdf") {
     return NextResponse.json({ error: "Format ekspor tidak didukung" }, { status: 404 });
   }
   const session = await getSession();
@@ -20,7 +21,7 @@ export async function exportActivityReport(
   const rows = await loadAllActivities(filters);
   const { columns, data } = activityExportData(rows, accessOnly);
   const title = accessOnly ? "Riwayat Audit Akses Dokumen" : "Riwayat Aktivitas Sistem";
-  const report = await createReportFile(title, columns, data, format);
+  const report = await createReportFile(title, columns, data, fmt === "pdf" ? "pdf" : "xlsx");
   const filename = accessOnly ? "audit-akses" : "riwayat-aktivitas";
 
   return new Response(new Uint8Array(report.buffer), {
