@@ -45,7 +45,7 @@ services:
     restart: always
     command: tunnel --no-autoupdate run
     environment:
-      - TUNNEL_TOKEN=f94c3663-ec6b-4d7b-ae67-2f835a10db80
+      - TUNNEL_TOKEN=eyJhIjoiOTY1YTA1Y2I1NGZkYTYyOTBhZGRkMWZlOTM0YTJiMTgiLCJ0IjoiZjk0YzM2NjMtZWM2Yi00ZDdiLWFlNjctMmY4MzVhMTBkYjgwIiwicyI6Ik5qTTFNekE0TkRrdFpHVXdNQzAwWm1FMUxUZ3pNemd0WmpWa01ERTNNVGMzTkRnMSJ9
     networks: [paperless]
 
 volumes:
